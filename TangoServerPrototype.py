@@ -6,6 +6,9 @@ A. L. Sanin, started 05.07.2021
 """
 import os
 import sys
+import threading
+from functools import wraps
+
 if os.path.realpath('../TangoUtils') not in sys.path: sys.path.append(os.path.realpath('../TangoUtils'))
 
 import collections
@@ -40,6 +43,84 @@ FMT = os.path.getmtime(__file__)
 FMTS = time.strftime("%d-%m-%Y-%H:%M:%S", time.gmtime(os.path.getmtime(__file__)))
 
 
+import threading
+import weakref
+from functools import wraps
+
+
+import inspect
+import threading
+import weakref
+from functools import wraps
+
+def safe_call(func=None, *, default=None):
+    """
+    Перехватывает все исключения (кроме KeyboardInterrupt и SystemExit).
+    Можно использовать как @safe_call или @safe_call(default=...).
+    """
+    def decorator(f):
+        @wraps(f)
+        def wrapper(*args, **kwargs):
+            try:
+                return f(*args, **kwargs)
+            except Exception:
+                log_exception("Ошибка при выполнении %s", f.__qualname__)
+                return default
+        return wrapper
+
+    if func is not None:
+        return decorator(func)
+    return decorator
+
+def is_target_method(attr_name: str, attr_value) -> bool:
+    if attr_name.startswith("__"):
+        return False
+
+    # 1. Проверка по префиксу имени (добавьте 'init_device', если его тоже нужно блокировать)
+    if attr_name.startswith(("read_", "write_", "delete_device")) or attr_name == "init_device":
+        return inspect.isfunction(attr_value)
+
+    # 2. Проверка наличия декоратора @command
+    # В PyTango @command добавляет служебные атрибуты на функцию (например, __tango_command__ или fget)
+    if inspect.isfunction(attr_value):
+        has_command_attr = any(
+            "command" in key.lower() for key in getattr(attr_value, "__dict__", {})
+        )
+        if has_command_attr:
+            return True
+
+    return False
+
+
+def thread_safe_per_instance(cls):
+    locks: dict[int, threading.RLock] = {}
+    guard = threading.Lock()
+
+    def get_lock(instance) -> threading.RLock:
+        obj_id = id(instance)
+        lock = locks.get(obj_id, None)
+        if lock is None:
+            with guard:
+                lock = locks.get(obj_id, None)
+                if lock is None:
+                    lock = threading.RLock()
+                    locks[obj_id] = lock
+                    try:
+                        weakref.finalize(instance, locks.pop, obj_id, None)
+                    except TypeError:
+                        pass
+        return lock
+
+    for attr_name, attr_value in cls.__dict__.items():
+        if inspect.isfunction(attr_value) and not attr_name.startswith("__"):
+            @wraps(attr_value)
+            def locked_method(self, *args, _func=attr_value, **kwargs):
+                with get_lock(self):
+                    return _func(self, *args, **kwargs)
+
+            setattr(cls, attr_name, locked_method)
+
+    return cls
 class TangoServerPrototype(Device):
     # ******** class variables ***********
     server_version_value = APPLICATION_VERSION + ' ' + FMTS

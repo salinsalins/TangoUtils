@@ -1,12 +1,15 @@
+import os
+import sys
+if os.path.realpath('../TangoUtils') not in sys.path: sys.path.append(os.path.realpath('../TangoUtils'))
+
 import inspect
 import logging
 
-import sys
+import tango
+from tango.server import Device, attribute
 from tango import DevFailed
 
 import config_logger
-import tango
-from tango.server import Device, attribute
 
 # from tango._tango import DbData, DbDatum
 
