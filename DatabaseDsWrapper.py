@@ -109,12 +109,35 @@ def parse_reply_body(body: bytes, offset: int, endian: str) -> str:
             return f' -> "{val}"'
 
         # tk_alias (21) / tk_sequence (19) -> DevVarStringArray
-        if tk_kind in (19, 21):
+        # tk_alias (21) / tk_sequence (19) -> DevVarStringArray или DevVarLongStringArray
+        if tk_kind in (15, 19, 21):
             offset = align(offset, 4)
             encap_len = struct.unpack_from(f"{endian}I", body, offset)[0]
+            encap_bytes = b""
             if encap_len <= len(body) - offset:
+                encap_bytes = body[offset + 4 : offset + 4 + encap_len]
                 offset = align(offset + 4 + encap_len, 4)
 
+            # Если ответ имеет тип DevVarLongStringArray (например, DbGetDeviceInfo)
+            if b"LongStringArray" in encap_bytes and offset + 4 <= len(body):
+                l_count = struct.unpack_from(f"{endian}I", body, offset)[0]
+                offset += 4
+                longs = list(struct.unpack_from(f"{endian}{l_count}i", body, offset))
+                offset += l_count * 4
+                
+                s_count = struct.unpack_from(f"{endian}I", body, offset)[0]
+                offset += 4
+                strings = []
+                for _ in range(min(s_count, 10)):
+                    val, offset = read_cdr_string(body, offset, endian)
+                    # Сокращаем длинный IOR в логах для читаемости
+                    if val.startswith("IOR:") and len(val) > 24:
+                        val = f"{val[:16]}...({len(val)}B)"
+                    strings.append(f'"{val}"')
+                suffix = f", ... (+{s_count - 10})" if s_count > 10 else ""
+                return f" -> longs={longs}, strings=[{', '.join(strings)}{suffix}]"
+
+            # Обычный DevVarStringArray
             items = []
             scan = offset
             while scan + 4 <= len(body) and len(items) < 10:
