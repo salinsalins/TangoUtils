@@ -92,9 +92,25 @@ def read_cdr_string(buf: bytes, offset: int, endian: str) -> tuple[str, int]:
 
 def parse_command_inout(body: bytes, offset: int, endian: str) -> tuple[str, str]:
     try:
+        # 1. Находим точное начало аргументов сразу после "command_inout..."
+        op_idx = body.find(b"command_inout")
+        if op_idx != -1:
+            op_len = struct.unpack_from(f"{endian}I", body, op_idx - 4)[0]
+            after_op = align(op_idx + op_len, 4)
+            for delta in (4, 8):
+                cand = after_op + delta
+                if cand + 4 <= len(body):
+                    clen = struct.unpack_from(f"{endian}I", body, cand)[0]
+                    if 3 <= clen <= 64 and cand + 4 + clen <= len(body):
+                        raw_cmd = body[cand + 4 : cand + 4 + clen]
+                        if raw_cmd.startswith(b"Db") and raw_cmd.endswith(b"\x00"):
+                            offset = cand
+                            break
+
+        offset = align(offset, 4)
         cmd_name, offset = read_cdr_string(body, offset, endian)
         if not cmd_name:
-            return "", ""
+            return "RAW", ""
 
         tag = classify_db_command(cmd_name)
 
@@ -105,34 +121,49 @@ def parse_command_inout(body: bytes, offset: int, endian: str) -> tuple[str, str
         tk_kind = struct.unpack_from(f"{endian}I", body, offset)[0]
         offset += 4
 
+        # tk_null (0) / tk_void (1) -> команда без аргументов (например, DbInfo)
         if tk_kind in (0, 1):
             return tag, f"{cmd_name}()"
 
+        # tk_string (18) -> одиночная строка
         if tk_kind == 18:
             val, _ = read_cdr_string(body, offset, endian)
             return tag, f'{cmd_name}("{val}")'
 
+        # tk_alias (21) / tk_sequence (19) -> пропускаем TypeCode и читаем строки аргументов
         if tk_kind in (19, 21):
             offset = align(offset, 4)
             encap_len = struct.unpack_from(f"{endian}I", body, offset)[0]
-            offset = align(offset + 4 + encap_len, 4)
+            if encap_len <= len(body) - offset:
+                offset = align(offset + 4 + encap_len, 4)
 
-            if offset + 4 <= len(body):
-                count = struct.unpack_from(f"{endian}I", body, offset)[0]
-                offset += 4
-                if count == 0:
-                    return tag, f"{cmd_name}([])"
-                if count <= 1000:
-                    items = []
-                    for _ in range(min(count, 5)):
-                        val, offset = read_cdr_string(body, offset, endian)
-                        items.append(f'"{val}"')
-                    suffix = f", ... (+{count - 5})" if count > 5 else ""
-                    return tag, f"{cmd_name}([{', '.join(items)}{suffix}])"
+            # Извлекаем строковые аргументы из области Any (до ClntIdent в конце пакета)
+            # Отсекаем хвост ClntIdent (если есть маркер java/cpp клиента)
+            end_limit = len(body)
+            for marker in (b"jive", b"cpp", b"python"):
+                m_idx = body.find(marker, offset)
+                if m_idx != -1:
+                    end_limit = min(end_limit, m_idx - 12)
 
-        return tag, f"{cmd_name}(...)"
-    except Exception:
-        return "", ""
+            items = []
+            scan = offset
+            while scan + 4 <= end_limit and len(items) < 5:
+                slen = struct.unpack_from(f"{endian}I", body, scan)[0]
+                if 2 <= slen <= 256 and scan + 4 + slen <= end_limit:
+                    raw = body[scan + 4 : scan + 4 + slen]
+                    if raw.endswith(b"\x00") and all(32 <= b < 127 for b in raw[:-1]):
+                        items.append(f'"{raw[:-1].decode("ascii")}"')
+                        scan = align(scan + 4 + slen, 4)
+                        continue
+                scan += 4
+
+            if items:
+                return tag, f"{cmd_name}([{', '.join(items)}])"
+            return tag, f"{cmd_name}([])"
+
+        return tag, f"{cmd_name}(tk={tk_kind})"
+    except Exception as exc:
+        return "ERR", f"parse_err: {exc}"
 
 
 def extract_command_args(operation: str, body: bytes, offset: int, endian: str) -> str:
@@ -179,9 +210,12 @@ def extract_command_args(operation: str, body: bytes, offset: int, endian: str) 
     return ""
 
 
-def parse_giop_packet(packet: bytes) -> Optional[str]:
+import time
+
+# В parse_giop_packet меняем возвращаемое значение на tuple[Optional[str], dict]:
+def parse_giop_packet(packet: bytes) -> tuple[Optional[str], dict]:
     if len(packet) < 12 or packet[:4] != b"GIOP":
-        return None
+        return None, {}
 
     major, minor, flags, msg_type = packet[4], packet[5], packet[6], packet[7]
     endian = "<" if (flags & 0x01) else ">"
@@ -193,6 +227,9 @@ def parse_giop_packet(packet: bytes) -> Optional[str]:
         try:
             if (major, minor) >= (1, 2):
                 req_id = struct.unpack_from(f"{endian}I", body, 0)[0]
+                resp_flags = body[4]  # В GIOP 1.2: bit 0 (0x01) == response_expected
+                expect_reply = bool(resp_flags & 0x01)
+
                 offset = 8
                 disp = struct.unpack_from(f"{endian}H", body, offset)[0]
                 offset += 2
@@ -230,11 +267,11 @@ def parse_giop_packet(packet: bytes) -> Optional[str]:
                 if rem != 0:
                     offset += 8 - rem
 
-                # args_str = extract_command_args(operation, body, offset, endian)
                 tag, args_str = extract_command_args(operation, body, offset, endian)
                 tag_prefix = f"[{tag}] " if tag else ""
-                return f"GIOP {major}.{minor} {msg_name} [id={req_id}] {tag_prefix}-> {operation}({args_str})"
-                # return f"GIOP {major}.{minor} {msg_name} [id={req_id}] -> {operation}({args_str})"
+                desc = f"{tag_prefix}{operation}({args_str})"
+                log_line = f"GIOP {major}.{minor} {msg_name} [id={req_id}] -> {desc}"
+                return log_line, {"type": "req", "id": req_id, "expect_reply": expect_reply, "desc": desc}
 
             else:
                 # GIOP 1.0 / 1.1 RequestHeader
@@ -247,6 +284,7 @@ def parse_giop_packet(packet: bytes) -> Optional[str]:
 
                 offset = align(offset, 4)
                 req_id = struct.unpack_from(f"{endian}I", body, offset)[0]
+                expect_reply = bool(body[offset + 4])  # В GIOP 1.0/1.1: boolean сразу после req_id
                 offset += 8
 
                 key_len = struct.unpack_from(f"{endian}I", body, offset)[0]
@@ -254,16 +292,15 @@ def parse_giop_packet(packet: bytes) -> Optional[str]:
 
                 operation, offset = read_cdr_string(body, offset, endian)
 
-                # Пропускаем requesting_principal в GIOP 1.0/1.1
                 offset = align(offset, 4)
                 prin_len = struct.unpack_from(f"{endian}I", body, offset)[0]
                 offset = align(offset + 4 + prin_len, 4)
 
-                # args_str = extract_command_args(operation, body, offset, endian)
-                # return f"GIOP {major}.{minor} {msg_name} [id={req_id}] -> {operation}({args_str})"
                 tag, args_str = extract_command_args(operation, body, offset, endian)
                 tag_prefix = f"[{tag}] " if tag else ""
-                return f"GIOP {major}.{minor} {msg_name} [id={req_id}] {tag_prefix}-> {operation}({args_str})"
+                desc = f"{tag_prefix}{operation}({args_str})"
+                log_line = f"GIOP {major}.{minor} {msg_name} [id={req_id}] -> {desc}"
+                return log_line, {"type": "req", "id": req_id, "expect_reply": expect_reply, "desc": desc}
 
         except (struct.error, ValueError):
             pass
@@ -282,7 +319,6 @@ def parse_giop_packet(packet: bytes) -> Optional[str]:
             if (major, minor) >= (1, 2):
                 req_id, reply_status = struct.unpack_from(f"{endian}II", body, 0)
             else:
-                # В GIOP 1.0/1.1 ReplyHeader начинается с service_context
                 sc_count = struct.unpack_from(f"{endian}I", body, 0)[0]
                 offset = 4
                 for _ in range(sc_count):
@@ -293,20 +329,48 @@ def parse_giop_packet(packet: bytes) -> Optional[str]:
                 req_id, reply_status = struct.unpack_from(f"{endian}II", body, offset)
 
             st_str = status_map.get(reply_status, str(reply_status))
-            return f"GIOP {major}.{minor} {msg_name} [id={req_id}] status={st_str}"
+            log_line = f"GIOP {major}.{minor} {msg_name} [id={req_id}] status={st_str}"
+            return log_line, {"type": "rep", "id": req_id}
         except struct.error:
             pass
 
-    return f"GIOP {major}.{minor} {msg_name} (size={len(packet)}B)"
+    # --- ОТМЕНА ЗАПРОСА (CancelRequest, msg_type == 2) ---
+    elif msg_type == 2 and len(body) >= 4:
+        req_id = struct.unpack_from(f"{endian}I", body, 0)[0]
+        return f"GIOP {major}.{minor} {msg_name} [id={req_id}]", {"type": "cancel", "id": req_id}
+
+    return f"GIOP {major}.{minor} {msg_name} (size={len(packet)}B)", {}
 
 
 MAX_GIOP_BUFFER_SIZE = 10 * 1024 * 1024  # Лимит 10 МБ на буфер инспекции
+
+async def watchdog_unanswered(
+    pending_requests: dict[int, dict],
+    peer_str: str,
+    timeout_sec: float = 3.0,
+):
+    """Периодически проверяет запросы, на которые долго нет ответа."""
+    try:
+        while True:
+            await asyncio.sleep(1.0)
+            now = time.monotonic()
+            for req_id, info in list(pending_requests.items()):
+                elapsed = now - info["ts"]
+                if elapsed >= timeout_sec and not info["warned"]:
+                    info["warned"] = True
+                    logging.warning(
+                        f"[{peer_str}] НЕТ ОТВЕТА уже {elapsed:.1f}с на запрос [id={req_id}]: {info['desc']}"
+                    )
+    except asyncio.CancelledError:
+        pass
+
 
 async def pipe(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     direction: str,
     peer_str: str,
+    pending_requests: dict[int, dict],
     inspect: bool = True,
 ):
     giop_buffer = bytearray()
@@ -318,8 +382,6 @@ async def pipe(
 
             if inspect:
                 giop_buffer.extend(chunk)
-
-                # Защита от переполнения памяти при невалидном потоке или огромных пакетах
                 if len(giop_buffer) > MAX_GIOP_BUFFER_SIZE:
                     logging.warning(f"[{peer_str}] {direction} | GIOP buffer overflow (>10MB), сброс")
                     giop_buffer.clear()
@@ -343,7 +405,6 @@ async def pipe(
                     msg_size = struct.unpack_from(f"{endian}I", giop_buffer, 8)[0]
                     total_len = 12 + msg_size
 
-                    # Защита от битого заголовка с завышенным msg_size
                     if total_len > MAX_GIOP_BUFFER_SIZE:
                         logging.warning(f"[{peer_str}] {direction} | Слишком большой пакет GIOP ({total_len}B), пропуск")
                         del giop_buffer[:4]
@@ -355,21 +416,36 @@ async def pipe(
                     packet = bytes(giop_buffer[:total_len])
                     del giop_buffer[:total_len]
 
-                    info = parse_giop_packet(packet)
-                    if info:
-                        logging.info(f"[{peer_str}] {direction} | {info}")
+                    info_str, meta = parse_giop_packet(packet)
+                    if info_str:
+                        req_id = meta.get("id")
+                        m_type = meta.get("type")
+
+                        if m_type == "req" and meta.get("expect_reply"):
+                            pending_requests[req_id] = {
+                                "ts": time.monotonic(),
+                                "desc": meta["desc"],
+                                "warned": False,
+                            }
+                            logging.info(f"[{peer_str}] {direction} | {info_str}")
+
+                        elif m_type == "rep":
+                            req_info = pending_requests.pop(req_id, None)
+                            if req_info:
+                                rtt_ms = (time.monotonic() - req_info["ts"]) * 1000
+                                logging.info(f"[{peer_str}] {direction} | {info_str} ({rtt_ms:.1f} ms)")
+                            else:
+                                logging.warning(f"[{peer_str}] {direction} | {info_str} (ответ на неизвестный/уже закрытый id)")
+
+                        elif m_type == "cancel":
+                            pending_requests.pop(req_id, None)
+                            logging.info(f"[{peer_str}] {direction} | {info_str}")
+
+                        else:
+                            logging.info(f"[{peer_str}] {direction} | {info_str}")
 
     except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
         pass
-
-
-async def close_writer(writer: asyncio.StreamWriter):
-    if not writer.is_closing():
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except Exception:
-            pass
 
 
 async def handle_client(
@@ -393,24 +469,50 @@ async def handle_client(
         await close_writer(client_writer)
         return
 
+    pending_requests: dict[int, dict] = {}
+
     task1 = asyncio.create_task(
-        pipe(client_reader, target_writer, "C -> DB", peer_str, inspect)
+        pipe(client_reader, target_writer, "C -> DB", peer_str, pending_requests, inspect)
     )
     task2 = asyncio.create_task(
-        pipe(target_reader, client_writer, "DB -> C", peer_str, inspect)
+        pipe(target_reader, client_writer, "DB -> C", peer_str, pending_requests, inspect)
+    )
+    wd_task = asyncio.create_task(
+        watchdog_unanswered(pending_requests, peer_str, timeout_sec=3.0)
     )
 
     done, pending = await asyncio.wait(
         [task1, task2], return_when=asyncio.FIRST_COMPLETED
     )
+    wd_task.cancel()
     for task in pending:
         task.cancel()
+    await asyncio.gather(*pending, wd_task, return_exceptions=True)
+
+    # Проверяем, остались ли запросы, которые так и не получили ответ к моменту разрыва
+    if pending_requests:
+        now = time.monotonic()
+        for req_id, info in pending_requests.items():
+            elapsed = now - info["ts"]
+            logging.error(
+                f"[{peer_str}] ПОТЕРЯН ОТВЕТ при закрытии соединения! "
+                f"[id={req_id}] ждал {elapsed:.2f}с: {info['desc']}"
+            )
 
     await asyncio.gather(
         close_writer(client_writer),
         close_writer(target_writer),
     )
     logging.info(f"Отключение: {peer_str}")
+
+
+async def close_writer(writer: asyncio.StreamWriter):
+    if not writer.is_closing():
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
 
 
 WRITE_CMD_PREFIXES = (
