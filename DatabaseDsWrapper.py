@@ -11,7 +11,7 @@ logging.basicConfig(
 
 GIOP_MSG_TYPES = {
     0: "Request",
-    1: "Reply",
+    1: "Reply  ",
     2: "CancelRequest",
     3: "LocateRequest",
     4: "LocateReply",
@@ -90,58 +90,49 @@ def read_cdr_string(buf: bytes, offset: int, endian: str) -> tuple[str, int]:
     return raw.decode("utf-8", errors="replace"), offset + str_len
 
 
-def parse_command_inout(body: bytes, offset: int, endian: str) -> str:
-    """
-    Разбирает аргументы CORBA-операций command_inout / command_inout_2 / command_inout_4:
-    (in string command, in any argin, ...)
-    """
+def parse_command_inout(body: bytes, offset: int, endian: str) -> tuple[str, str]:
     try:
-        # 1. Имя реальной команды БД (первый параметр - string)
         cmd_name, offset = read_cdr_string(body, offset, endian)
         if not cmd_name:
-            return ""
+            return "", ""
 
-        # 2. Разбор CORBA::Any (TypeCode + Value)
+        tag = classify_db_command(cmd_name)
+
         offset = align(offset, 4)
         if offset + 4 > len(body):
-            return f"{cmd_name}()"
+            return tag, f"{cmd_name}()"
 
         tk_kind = struct.unpack_from(f"{endian}I", body, offset)[0]
         offset += 4
 
-        # tk_null (0) или tk_void (1) -> команда без входных аргументов (например, DbInfo)
         if tk_kind in (0, 1):
-            return f"{cmd_name}()"
+            return tag, f"{cmd_name}()"
 
-        # tk_string (18): строковый аргумент (например, DbGetDeviceInfo)
         if tk_kind == 18:
             val, _ = read_cdr_string(body, offset, endian)
-            return f'{cmd_name}("{val}")'
+            return tag, f'{cmd_name}("{val}")'
 
-        # tk_alias (21) или tk_sequence (19): в Tango это почти всегда DevVarStringArray
         if tk_kind in (19, 21):
-            # Пропускаем CDR-инкапсуляцию описания TypeCode (length + bytes)
             offset = align(offset, 4)
             encap_len = struct.unpack_from(f"{endian}I", body, offset)[0]
             offset = align(offset + 4 + encap_len, 4)
 
-            # Читаем саму последовательность (count + элементы)
             if offset + 4 <= len(body):
                 count = struct.unpack_from(f"{endian}I", body, offset)[0]
                 offset += 4
                 if count == 0:
-                    return f"{cmd_name}([])"
+                    return tag, f"{cmd_name}([])"
                 if count <= 1000:
                     items = []
                     for _ in range(min(count, 5)):
                         val, offset = read_cdr_string(body, offset, endian)
                         items.append(f'"{val}"')
                     suffix = f", ... (+{count - 5})" if count > 5 else ""
-                    return f"{cmd_name}([{', '.join(items)}{suffix}])"
+                    return tag, f"{cmd_name}([{', '.join(items)}{suffix}])"
 
-        return f"{cmd_name}(...)"
+        return tag, f"{cmd_name}(...)"
     except Exception:
-        return ""
+        return "", ""
 
 
 def extract_command_args(operation: str, body: bytes, offset: int, endian: str) -> str:
@@ -239,8 +230,11 @@ def parse_giop_packet(packet: bytes) -> Optional[str]:
                 if rem != 0:
                     offset += 8 - rem
 
-                args_str = extract_command_args(operation, body, offset, endian)
-                return f"GIOP {major}.{minor} {msg_name} [id={req_id}] -> {operation}({args_str})"
+                # args_str = extract_command_args(operation, body, offset, endian)
+                tag, args_str = extract_command_args(operation, body, offset, endian)
+                tag_prefix = f"[{tag}] " if tag else ""
+                return f"GIOP {major}.{minor} {msg_name} [id={req_id}] {tag_prefix}-> {operation}({args_str})"
+                # return f"GIOP {major}.{minor} {msg_name} [id={req_id}] -> {operation}({args_str})"
 
             else:
                 # GIOP 1.0 / 1.1 RequestHeader
@@ -265,8 +259,11 @@ def parse_giop_packet(packet: bytes) -> Optional[str]:
                 prin_len = struct.unpack_from(f"{endian}I", body, offset)[0]
                 offset = align(offset + 4 + prin_len, 4)
 
-                args_str = extract_command_args(operation, body, offset, endian)
-                return f"GIOP {major}.{minor} {msg_name} [id={req_id}] -> {operation}({args_str})"
+                # args_str = extract_command_args(operation, body, offset, endian)
+                # return f"GIOP {major}.{minor} {msg_name} [id={req_id}] -> {operation}({args_str})"
+                tag, args_str = extract_command_args(operation, body, offset, endian)
+                tag_prefix = f"[{tag}] " if tag else ""
+                return f"GIOP {major}.{minor} {msg_name} [id={req_id}] {tag_prefix}-> {operation}({args_str})"
 
         except (struct.error, ValueError):
             pass
@@ -411,6 +408,32 @@ async def handle_client(
         close_writer(target_writer),
     )
     logging.info(f"Отключение: {peer_str}")
+
+WRITE_CMD_PREFIXES = (
+    "DbPut",
+    "DbAdd",
+    "DbDelete",
+    "DbExport",
+    "DbUnExport",
+    "DbImport",
+    "DbRename",
+    "DbSet",
+    "DbRegister",
+    "DbUnregister",
+)
+
+READ_CMD_PREFIXES = (
+    "DbGet",
+    "DbInfo",
+    "DbMySqlSelect",
+)
+
+def classify_db_command(cmd_name: str) -> str:
+    if cmd_name.startswith(WRITE_CMD_PREFIXES):
+        return "WRITE"
+    if cmd_name.startswith(READ_CMD_PREFIXES):
+        return "READ"
+    return "OTHER"
 
 
 async def main(
