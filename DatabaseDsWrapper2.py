@@ -18,9 +18,20 @@ DB1_PORT = 10000
 DB2_HOST = "127.0.0.1"
 DB2_PORT = 10000
 
-T1_FAILOVER_TIMEOUT = 0.5   # T1: time to wait for DB1 before falling back to DB2
-DB1_MAX_TIMEOUT = 3.0       # Total max time to wait for DB1 (for late comparison)
-DB2_MAX_TIMEOUT = 3.0       # Total max time to wait for DB2
+T1_FAILOVER_TIMEOUT = 1.0
+DB1_MAX_TIMEOUT = 3.0
+DB2_MAX_TIMEOUT = 3.0
+
+GIOP_MSG_TYPES = {
+    0: "Request",
+    1: "Reply",
+    2: "CancelRequest",
+    3: "LocateRequest",
+    4: "LocateReply",
+    5: "CloseConnection",
+    6: "MessageError",
+    7: "Fragment",
+}
 
 
 class CDRReader:
@@ -36,12 +47,16 @@ class CDRReader:
 
     def read_ulong(self) -> int:
         self.align(4)
+        if self.offset + 4 > len(self.data):
+            raise ValueError(f"CDR buffer underflow at offset {self.offset} (len={len(self.data)})")
         val = struct.unpack_from(f"{self.endian}I", self.data, self.offset)[0]
         self.offset += 4
         return val
 
     def read_long(self) -> int:
         self.align(4)
+        if self.offset + 4 > len(self.data):
+            raise ValueError(f"CDR buffer underflow at offset {self.offset} (len={len(self.data)})")
         val = struct.unpack_from(f"{self.endian}i", self.data, self.offset)[0]
         self.offset += 4
         return val
@@ -50,6 +65,8 @@ class CDRReader:
         length = self.read_ulong()
         if length == 0:
             return ""
+        if self.offset + length > len(self.data):
+            raise ValueError(f"CDR string underflow at offset {self.offset} (need {length}, len={len(self.data)})")
         raw = self.data[self.offset : self.offset + length - 1]
         self.offset += length
         return raw.decode("utf-8", errors="replace")
@@ -68,7 +85,16 @@ def _sanitize_strings(strings: list[str]) -> list[str]:
 
 
 def extract_clean_tango_reply(giop_packet: bytes):
+    msg_type = giop_packet[7]
     is_le = bool(giop_packet[6] & 0x01)
+    endian = "<" if is_le else ">"
+
+    if msg_type == 4:  # LocateReply: header(12) + req_id(4) + locate_status(4) [+ optional IOR]
+        if len(giop_packet) >= 20:
+            locate_status = struct.unpack_from(f"{endian}I", giop_packet, 16)[0]
+            return ("LocateReply", locate_status)
+        return ("LocateReply", giop_packet[12:])
+
     version_minor = giop_packet[5]
     reader = CDRReader(giop_packet, is_le)
     reader.offset = 12
@@ -129,20 +155,32 @@ def extract_request_id(giop_packet: bytes) -> int:
     flags = giop_packet[6]
     endian_fmt = "<I" if (flags & 0x01) else ">I"
     version_minor = giop_packet[5]
+    msg_type = giop_packet[7]
 
-    if version_minor in (0, 1):
-        offset = 12
-        seq_len = struct.unpack(endian_fmt, giop_packet[offset:offset+4])[0]
+    # LocateRequest (3), LocateReply (4), CancelRequest (2), and all GIOP 1.2+ messages
+    # have request_id directly at bytes 12..16
+    if msg_type in (2, 3, 4) or version_minor >= 2:
+        if len(giop_packet) < 16:
+            raise ValueError(f"Packet too short for request_id: len={len(giop_packet)}")
+        return struct.unpack_from(endian_fmt, giop_packet, 12)[0]
+
+    # Request (0) and Reply (1) in GIOP 1.0/1.1 start with ServiceContextList
+    offset = 12
+    if offset + 4 > len(giop_packet):
+        raise ValueError(f"Packet too short for ServiceContextList: len={len(giop_packet)}")
+    seq_len = struct.unpack_from(endian_fmt, giop_packet, offset)[0]
+    offset += 4
+    for _ in range(seq_len):
+        if offset + 8 > len(giop_packet):
+            raise ValueError(f"Packet truncated inside ServiceContextList: len={len(giop_packet)}, offset={offset}")
         offset += 4
-        for _ in range(seq_len):
-            offset += 4
-            data_len = struct.unpack(endian_fmt, giop_packet[offset:offset+4])[0]
-            offset += 4 + data_len
-            if offset % 4 != 0:
-                offset += 4 - (offset % 4)
-        return struct.unpack(endian_fmt, giop_packet[offset:offset+4])[0]
-    else:
-        return struct.unpack(endian_fmt, giop_packet[12:16])[0]
+        data_len = struct.unpack_from(endian_fmt, giop_packet, offset)[0]
+        offset += 4 + data_len
+        if offset % 4 != 0:
+            offset += 4 - (offset % 4)
+    if offset + 4 > len(giop_packet):
+        raise ValueError(f"Packet truncated before request_id: len={len(giop_packet)}, offset={offset}")
+    return struct.unpack_from(endian_fmt, giop_packet, offset)[0]
 
 
 class RequestContext:
@@ -153,7 +191,6 @@ class RequestContext:
         self.sent_to_client: bool = False
         self.t1_expired: bool = False
         self.db1_event = asyncio.Event()
-        self.db2_event = asyncio.Event()
         self.both_done = asyncio.Event()
 
 
@@ -172,8 +209,16 @@ class ClientSession:
             await self.client_writer.drain()
 
     def _compare_replies(self, ctx: RequestContext):
-        clean_p1 = extract_clean_tango_reply(ctx.db1_reply)
-        clean_p2 = extract_clean_tango_reply(ctx.db2_reply)
+        try:
+            clean_p1 = extract_clean_tango_reply(ctx.db1_reply)
+            clean_p2 = extract_clean_tango_reply(ctx.db2_reply)
+        except Exception as e:
+            logger.error(
+                f"[{self.client_addr}] Parse error during compare [req_id={ctx.req_id}]: {e}\n"
+                f"  DB1 hex: {ctx.db1_reply.hex()}\n"
+                f"  DB2 hex: {ctx.db2_reply.hex()}"
+            )
+            return
 
         if clean_p1 != clean_p2:
             logger.error(
@@ -185,77 +230,74 @@ class ClientSession:
             logger.info(f"[{self.client_addr}] OK [req_id={ctx.req_id}] - replies match")
 
     async def manage_request_lifecycle(self, ctx: RequestContext):
-        # Stage 1: Wait up to T1_FAILOVER_TIMEOUT for DB1
         try:
             await asyncio.wait_for(ctx.db1_event.wait(), timeout=T1_FAILOVER_TIMEOUT)
         except asyncio.TimeoutError:
             async with self.lock:
                 ctx.t1_expired = True
-                if not ctx.sent_to_client:
-                    if ctx.db2_reply is not None:
-                        ctx.sent_to_client = True
-                        logger.warning(
-                            f"[{self.client_addr}] DB1 slow (> {T1_FAILOVER_TIMEOUT}s) for [req_id={ctx.req_id}]. "
-                            f"Forwarding ready DB2 reply to client; still waiting for DB1 up to {DB1_MAX_TIMEOUT}s."
-                        )
-                        await self._send_to_client(ctx.db2_reply)
-                    else:
-                        logger.warning(
-                            f"[{self.client_addr}] DB1 slow (> {T1_FAILOVER_TIMEOUT}s) for [req_id={ctx.req_id}] "
-                            f"and DB2 not ready yet. Will forward whichever responds first."
-                        )
+                if not ctx.sent_to_client and ctx.db2_reply is not None:
+                    ctx.sent_to_client = True
+                    logger.warning(
+                        f"[{self.client_addr}] DB1 slow (> {T1_FAILOVER_TIMEOUT}s) for [req_id={ctx.req_id}]. "
+                        f"Forwarding DB2 reply; still waiting for DB1."
+                    )
+                    await self._send_to_client(ctx.db2_reply)
 
-        # Stage 2: Wait up to remaining max timeout for both servers to finish
         max_wait = max(DB1_MAX_TIMEOUT, DB2_MAX_TIMEOUT)
-        remaining_timeout = max(0.0, max_wait - T1_FAILOVER_TIMEOUT)
+        remaining = max(0.0, max_wait - T1_FAILOVER_TIMEOUT)
 
         try:
-            await asyncio.wait_for(ctx.both_done.wait(), timeout=remaining_timeout)
+            await asyncio.wait_for(ctx.both_done.wait(), timeout=remaining)
             return
         except asyncio.TimeoutError:
             pass
 
-        # Stage 3: Final timeout cleanup and error reporting
         async with self.lock:
             self.pending.pop(ctx.req_id, None)
-
             has_db1 = ctx.db1_reply is not None
             has_db2 = ctx.db2_reply is not None
 
             if not has_db1 and not has_db2:
                 logger.critical(
-                    f"[{self.client_addr}] [MEGA-ERROR] BOTH SERVERS TIMEOUT (DB1 and DB2) "
-                    f"for [req_id={ctx.req_id}] (> {max_wait}s)! No reply sent to client."
+                    f"[{self.client_addr}] [MEGA-ERROR] BOTH SERVERS TIMEOUT for [req_id={ctx.req_id}]!"
                 )
             elif not has_db1 and has_db2:
                 logger.error(
-                    f"[{self.client_addr}] DB1 HARD TIMEOUT for [req_id={ctx.req_id}] "
-                    f"(> {DB1_MAX_TIMEOUT}s)! DB2 reply was used, comparison skipped."
+                    f"[{self.client_addr}] DB1 HARD TIMEOUT for [req_id={ctx.req_id}]! DB2 reply used."
                 )
                 if not ctx.sent_to_client:
                     ctx.sent_to_client = True
                     await self._send_to_client(ctx.db2_reply)
             elif has_db1 and not has_db2:
                 logger.error(
-                    f"[{self.client_addr}] DB2 HARD TIMEOUT for [req_id={ctx.req_id}] "
-                    f"(> {DB2_MAX_TIMEOUT}s)! DB1 reply was used, comparison skipped."
+                    f"[{self.client_addr}] DB2 HARD TIMEOUT for [req_id={ctx.req_id}]! DB1 reply used."
                 )
 
     async def handle_reply(self, source: str, packet: bytes):
         msg_type = packet[7]
-        if msg_type != 1:
+        msg_name = GIOP_MSG_TYPES.get(msg_type, f"Unknown({msg_type})")
+
+        if msg_type not in (1, 4):
+            logger.info(f"[{self.client_addr}] {source.upper()} -> CLIENT control msg: {msg_name}")
             if source == "db1":
                 await self._send_to_client(packet)
             return
 
-        req_id = extract_request_id(packet)
+        try:
+            req_id = extract_request_id(packet)
+        except Exception as e:
+            logger.error(
+                f"[{self.client_addr}] Failed to extract req_id from {source.upper()} ({msg_name}, len={len(packet)}): {e} | hex={packet.hex()}"
+            )
+            if source == "db1":
+                await self._send_to_client(packet)
+            return
 
         async with self.lock:
             ctx = self.pending.get(req_id)
             if ctx is None:
                 logger.warning(
-                    f"[{self.client_addr}] Late reply from {source.upper()} "
-                    f"for [req_id={req_id}] after hard timeout."
+                    f"[{self.client_addr}] Late {msg_name} from {source.upper()} for [req_id={req_id}]"
                 )
                 return
 
@@ -266,24 +308,15 @@ class ClientSession:
                     ctx.sent_to_client = True
                     await self._send_to_client(packet)
                 elif ctx.t1_expired:
-                    logger.info(
-                        f"[{self.client_addr}] DB1 finally replied for [req_id={req_id}] "
-                        f"(after T1 failover). Running comparison with DB2."
-                    )
+                    logger.info(f"[{self.client_addr}] DB1 late reply arrived for [req_id={req_id}], comparing.")
 
             elif source == "db2":
                 ctx.db2_reply = packet
-                ctx.db2_event.set()
-                # If T1 already expired and client still has no reply, forward DB2 immediately
                 if ctx.t1_expired and not ctx.sent_to_client:
                     ctx.sent_to_client = True
-                    logger.warning(
-                        f"[{self.client_addr}] DB2 replied after T1 for [req_id={req_id}]. "
-                        f"Forwarding DB2 reply to client; still waiting for DB1."
-                    )
+                    logger.warning(f"[{self.client_addr}] Forwarding DB2 reply after T1 for [req_id={req_id}].")
                     await self._send_to_client(packet)
 
-            # Both replies arrived within hard timeouts -> compare and close context
             if ctx.db1_reply is not None and ctx.db2_reply is not None:
                 self.pending.pop(req_id, None)
                 ctx.both_done.set()
@@ -294,28 +327,36 @@ class ClientSession:
             while True:
                 packet = await read_giop_message(self.client_reader)
                 msg_type = packet[7]
+                msg_name = GIOP_MSG_TYPES.get(msg_type, f"Unknown({msg_type})")
 
-                if msg_type == 0:
-                    req_id = extract_request_id(packet)
-                    ctx = RequestContext(req_id)
+                if msg_type in (0, 3):
+                    try:
+                        req_id = extract_request_id(packet)
+                        ctx = RequestContext(req_id)
 
-                    async with self.lock:
-                        self.pending[req_id] = ctx
+                        async with self.lock:
+                            self.pending[req_id] = ctx
 
-                    task = asyncio.create_task(self.manage_request_lifecycle(ctx))
-                    self.bg_tasks.add(task)
-                    task.add_done_callback(self.bg_tasks.discard)
+                        task = asyncio.create_task(self.manage_request_lifecycle(ctx))
+                        self.bg_tasks.add(task)
+                        task.add_done_callback(self.bg_tasks.discard)
+                    except Exception as e:
+                        logger.error(
+                            f"[{self.client_addr}] Client {msg_name} req_id parse error (len={len(packet)}): {e} | hex={packet.hex()}"
+                        )
+                else:
+                    logger.info(f"[{self.client_addr}] CLIENT -> DBs control msg: {msg_name}")
 
-                writers = []
                 if db1_writer and not db1_writer.is_closing():
                     db1_writer.write(packet)
-                    writers.append(db1_writer.drain())
+                    await db1_writer.drain()
+
+                if DB1_HOST == DB2_HOST and DB1_PORT == DB2_PORT:
+                    await asyncio.sleep(0.01)
+
                 if db2_writer and not db2_writer.is_closing():
                     db2_writer.write(packet)
-                    writers.append(db2_writer.drain())
-
-                if writers:
-                    await asyncio.gather(*writers, return_exceptions=True)
+                    await db2_writer.drain()
 
         except (asyncio.IncompleteReadError, ConnectionResetError):
             pass
@@ -326,9 +367,16 @@ class ClientSession:
         try:
             while True:
                 packet = await read_giop_message(db_reader)
-                await self.handle_reply(source, packet)
-        except (asyncio.IncompleteReadError, ConnectionResetError):
-            logger.error(f"[{self.client_addr}] Connection to {source.upper()} lost!")
+                try:
+                    await self.handle_reply(source, packet)
+                except Exception as e:
+                    logger.error(
+                        f"[{self.client_addr}] Non-fatal error handling packet from {source.upper()} (len={len(packet)}): {e} | hex={packet.hex()}"
+                    )
+        except asyncio.IncompleteReadError:
+            logger.error(f"[{self.client_addr}] {source.upper()} closed connection (EOF)!")
+        except Exception as e:
+            logger.error(f"[{self.client_addr}] Reader {source.upper()} fatal error: {type(e).__name__}: {e}")
 
     async def run(self):
         logger.info(f"New connection from {self.client_addr}")
@@ -339,18 +387,20 @@ class ClientSession:
             db1_reader, db1_writer = await asyncio.wait_for(
                 asyncio.open_connection(DB1_HOST, DB1_PORT), timeout=DB1_MAX_TIMEOUT
             )
+            logger.info(f"[{self.client_addr}] Connected to DB1 ({DB1_HOST}:{DB1_PORT})")
         except Exception as e:
-            logger.error(f"[{self.client_addr}] Failed to connect to DB1 ({DB1_HOST}:{DB1_PORT}): {e}")
+            logger.error(f"[{self.client_addr}] Failed to connect to DB1: {e}")
 
         try:
             db2_reader, db2_writer = await asyncio.wait_for(
                 asyncio.open_connection(DB2_HOST, DB2_PORT), timeout=DB2_MAX_TIMEOUT
             )
+            logger.info(f"[{self.client_addr}] Connected to DB2 ({DB2_HOST}:{DB2_PORT})")
         except Exception as e:
-            logger.error(f"[{self.client_addr}] Failed to connect to DB2 ({DB2_HOST}:{DB2_PORT}): {e}")
+            logger.error(f"[{self.client_addr}] Failed to connect to DB2: {e}")
 
         if db1_writer is None and db2_writer is None:
-            logger.critical(f"[{self.client_addr}] [MEGA-ERROR] Both DB servers unreachable on connect!")
+            logger.critical(f"[{self.client_addr}] [MEGA-ERROR] Both DB servers unreachable!")
             self.client_writer.close()
             return
 
@@ -374,14 +424,10 @@ async def main():
     server = await asyncio.start_server(
         lambda r, w: ClientSession(r, w).run(),
         PROXY_HOST,
-        PROXY_PORT
+        PROXY_PORT,
+        reuse_address=True
     )
-    logger.info(
-        f"Dual proxy started on {PROXY_HOST}:{PROXY_PORT} "
-        f"(T1 failover: {T1_FAILOVER_TIMEOUT}s, DB1 max: {DB1_MAX_TIMEOUT}s, DB2 max: {DB2_MAX_TIMEOUT}s)"
-    )
-    logger.info(f"DB1 (primary): {DB1_HOST}:{DB1_PORT} | DB2 (backup/verify): {DB2_HOST}:{DB2_PORT}")
-
+    logger.info(f"Dual proxy started on {PROXY_HOST}:{PROXY_PORT}")
     async with server:
         await server.serve_forever()
 
