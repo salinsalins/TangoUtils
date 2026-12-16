@@ -89,6 +89,59 @@ def read_cdr_string(buf: bytes, offset: int, endian: str) -> tuple[str, int]:
     raw = buf[offset : offset + str_len].rstrip(b"\x00")
     return raw.decode("utf-8", errors="replace"), offset + str_len
 
+def parse_reply_body(body: bytes, offset: int, endian: str) -> str:
+    """Извлекает возвращаемые строки (DevVarStringArray / DevString) из тела GIOP Reply."""
+    try:
+        offset = align(offset, 4)
+        if offset + 4 > len(body):
+            return ""
+
+        tk_kind = struct.unpack_from(f"{endian}I", body, offset)[0]
+        offset += 4
+
+        # tk_null (0) / tk_void (1) -> пустой ответ (например, на DbPutDeviceProperty)
+        if tk_kind in (0, 1):
+            return ""
+
+        # tk_string (18) -> одиночная строка
+        if tk_kind == 18:
+            val, _ = read_cdr_string(body, offset, endian)
+            return f' -> "{val}"'
+
+        # tk_alias (21) / tk_sequence (19) -> DevVarStringArray
+        if tk_kind in (19, 21):
+            offset = align(offset, 4)
+            encap_len = struct.unpack_from(f"{endian}I", body, offset)[0]
+            if encap_len <= len(body) - offset:
+                offset = align(offset + 4 + encap_len, 4)
+
+            items = []
+            scan = offset
+            while scan + 4 <= len(body) and len(items) < 10:
+                slen = struct.unpack_from(f"{endian}I", body, scan)[0]
+                if 2 <= slen <= 512 and scan + 4 + slen <= len(body):
+                    raw = body[scan + 4 : scan + 4 + slen]
+                    if raw.endswith(b"\x00") and b"\x00" not in raw[:-1]:
+                        raw_str = raw[:-1]
+                        try:
+                            text = raw_str.decode("utf-8")
+                        except UnicodeDecodeError:
+                            text = raw_str.decode("cp1251", errors="replace")
+
+                        if text.isprintable():
+                            items.append(f'"{text}"')
+                            scan = align(scan + 4 + slen, 4)
+                            continue
+                scan += 4
+
+            if items:
+                suffix = ", ..." if scan + 4 < len(body) else ""
+                return f" -> [{', '.join(items)}{suffix}]"
+
+    except Exception:
+        pass
+    return ""
+
 
 def parse_command_inout(body: bytes, offset: int, endian: str) -> tuple[str, str]:
     try:
@@ -147,14 +200,21 @@ def parse_command_inout(body: bytes, offset: int, endian: str) -> tuple[str, str
 
             items = []
             scan = offset
-            while scan + 4 <= end_limit and len(items) < 5:
+            while scan + 4 <= end_limit and len(items) < 10:
                 slen = struct.unpack_from(f"{endian}I", body, scan)[0]
-                if 2 <= slen <= 256 and scan + 4 + slen <= end_limit:
+                if 2 <= slen <= 512 and scan + 4 + slen <= end_limit:
                     raw = body[scan + 4 : scan + 4 + slen]
-                    if raw.endswith(b"\x00") and all(32 <= b < 127 for b in raw[:-1]):
-                        items.append(f'"{raw[:-1].decode("ascii")}"')
-                        scan = align(scan + 4 + slen, 4)
-                        continue
+                    if raw.endswith(b"\x00") and b"\x00" not in raw[:-1]:
+                        raw_str = raw[:-1]
+                        try:
+                            text = raw_str.decode("utf-8")
+                        except UnicodeDecodeError:
+                            text = raw_str.decode("cp1251", errors="replace")
+
+                        if text.isprintable():
+                            items.append(f'"{text}"')
+                            scan = align(scan + 4 + slen, 4)
+                            continue
                 scan += 4
 
             if items:
@@ -318,7 +378,20 @@ def parse_giop_packet(packet: bytes) -> tuple[Optional[str], dict]:
         try:
             if (major, minor) >= (1, 2):
                 req_id, reply_status = struct.unpack_from(f"{endian}II", body, 0)
+                offset = 8
+                # Пропускаем service_context в GIOP 1.2 ReplyHeader
+                sc_count = struct.unpack_from(f"{endian}I", body, offset)[0]
+                offset += 4
+                for _ in range(sc_count):
+                    offset = align(offset, 4) + 4
+                    sc_len = struct.unpack_from(f"{endian}I", body, offset)[0]
+                    offset = align(offset + 4 + sc_len, 4)
+                # Выравнивание тела ответа по 8 байт от начала GIOP-пакета
+                rem = (offset + 12) % 8
+                if rem != 0:
+                    offset += 8 - rem
             else:
+                # В GIOP 1.0/1.1 ReplyHeader начинается с service_context
                 sc_count = struct.unpack_from(f"{endian}I", body, 0)[0]
                 offset = 4
                 for _ in range(sc_count):
@@ -327,9 +400,11 @@ def parse_giop_packet(packet: bytes) -> tuple[Optional[str], dict]:
                     offset = align(offset + 4 + sc_len, 4)
                 offset = align(offset, 4)
                 req_id, reply_status = struct.unpack_from(f"{endian}II", body, offset)
+                offset += 8
 
             st_str = status_map.get(reply_status, str(reply_status))
-            log_line = f"GIOP {major}.{minor} {msg_name} [id={req_id}] status={st_str}"
+            ret_str = parse_reply_body(body, offset, endian) if reply_status == 0 else ""
+            log_line = f"GIOP {major}.{minor} {msg_name} [id={req_id}] status={st_str}{ret_str}"
             return log_line, {"type": "rep", "id": req_id}
         except struct.error:
             pass
