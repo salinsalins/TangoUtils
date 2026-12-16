@@ -326,9 +326,12 @@ async def pipe(
                     continue
 
                 while len(giop_buffer) >= 12:
-                    # Поиск синхронизации по магической сигнатуре GIOP
                     if giop_buffer[:4] != b"GIOP":
                         idx = giop_buffer.find(b"GIOP")
+                        skipped = bytes(giop_buffer[:idx]) if idx != -1 else bytes(giop_buffer)
+                        logging.warning(
+                            f"[{peer_str}] {direction} | Не-GIOP данные ({len(skipped)}B): {skipped[:64]!r}"
+                        )
                         if idx == -1:
                             giop_buffer.clear()
                             break
@@ -408,6 +411,7 @@ async def handle_client(
         close_writer(target_writer),
     )
     logging.info(f"Отключение: {peer_str}")
+
 
 WRITE_CMD_PREFIXES = (
     "DbPut",
