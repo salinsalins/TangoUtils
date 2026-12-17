@@ -89,7 +89,7 @@ def extract_clean_tango_reply(giop_packet: bytes):
     is_le = bool(giop_packet[6] & 0x01)
     endian = "<" if is_le else ">"
 
-    if msg_type == 4:  # LocateReply: header(12) + req_id(4) + locate_status(4) [+ optional IOR]
+    if msg_type == 4:
         if len(giop_packet) >= 20:
             locate_status = struct.unpack_from(f"{endian}I", giop_packet, 16)[0]
             return ("LocateReply", locate_status)
@@ -118,23 +118,37 @@ def extract_clean_tango_reply(giop_packet: bytes):
         if reader.offset < len(giop_packet):
             reader.align(8)
 
-    if reader.offset >= len(giop_packet) or reply_status != 0:
+    remaining_bytes = len(giop_packet) - reader.offset
+    if remaining_bytes <= 0 or reply_status != 0:
         return (reply_status, giop_packet[reader.offset:])
 
-    tc_kind = reader.read_ulong()
-    if tc_kind in (0, 1):
-        return (reply_status, None)
+    # 1-byte primitive reply (e.g. CORBA boolean from _is_a / _non_existent)
+    if remaining_bytes == 1:
+        return (reply_status, bool(giop_packet[reader.offset]))
 
-    if tc_kind in (15, 21):
-        encap_len = reader.read_ulong()
-        reader.offset += encap_len
+    # Direct CORBA string reply (e.g. Tango::Database::name() -> "sys/database/2")
+    if remaining_bytes >= 5:
+        str_len = struct.unpack_from(f"{endian}I", giop_packet, reader.offset)[0]
+        if 0 < str_len == (remaining_bytes - 4):
+            return (reply_status, reader.read_string())
 
-        if tc_kind == 21:
-            return (reply_status, _sanitize_strings(reader.read_string_seq()))
-        elif tc_kind == 15:
-            longs = reader.read_long_seq()
-            strings = _sanitize_strings(reader.read_string_seq())
-            return (reply_status, (longs, strings))
+    # CORBA::Any reply (TypeCode + value)
+    if remaining_bytes >= 4:
+        peek_tc = struct.unpack_from(f"{endian}I", giop_packet, reader.offset)[0]
+        if peek_tc in (0, 1):
+            reader.read_ulong()
+            return (reply_status, None)
+        if peek_tc in (15, 21) and remaining_bytes >= 12:
+            tc_kind = reader.read_ulong()
+            encap_len = reader.read_ulong()
+            if reader.offset + encap_len <= len(giop_packet):
+                reader.offset += encap_len
+                if tc_kind == 21:
+                    return (reply_status, _sanitize_strings(reader.read_string_seq()))
+                elif tc_kind == 15:
+                    longs = reader.read_long_seq()
+                    strings = _sanitize_strings(reader.read_string_seq())
+                    return (reply_status, (longs, strings))
 
     return (reply_status, giop_packet[reader.offset:])
 
@@ -157,14 +171,11 @@ def extract_request_id(giop_packet: bytes) -> int:
     version_minor = giop_packet[5]
     msg_type = giop_packet[7]
 
-    # LocateRequest (3), LocateReply (4), CancelRequest (2), and all GIOP 1.2+ messages
-    # have request_id directly at bytes 12..16
     if msg_type in (2, 3, 4) or version_minor >= 2:
         if len(giop_packet) < 16:
             raise ValueError(f"Packet too short for request_id: len={len(giop_packet)}")
         return struct.unpack_from(endian_fmt, giop_packet, 12)[0]
 
-    # Request (0) and Reply (1) in GIOP 1.0/1.1 start with ServiceContextList
     offset = 12
     if offset + 4 > len(giop_packet):
         raise ValueError(f"Packet too short for ServiceContextList: len={len(giop_packet)}")
